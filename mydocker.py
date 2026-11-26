@@ -1,0 +1,518 @@
+import os, sys, ctypes, platform, stat, argparse, uuid, signal, time
+
+import cgroups
+import storage
+import network
+import state
+import ports
+
+CLONE_NEWNS  = 0x00020000
+CLONE_NEWUTS = 0x04000000
+CLONE_NEWPID = 0x20000000
+CLONE_NEWNET = 0x40000000
+
+MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC = 0x1, 0x2, 0x4, 0x8
+MS_REMOUNT = 0x20
+MS_BIND, MS_REC, MS_PRIVATE = 0x1000, 0x4000, 0x40000
+MS_STRICTATIME = 1 << 24
+MNT_DETACH = 2
+
+DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+SYS_PIVOT_ROOT = {"aarch64": 41, "x86_64": 155}[platform.machine()]
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                       ctypes.c_ulong, ctypes.c_char_p]
+libc.umount2.argtypes = [ctypes.c_char_p, ctypes.c_int]
+
+
+def check(ret, what):
+    if ret != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"{what}: {os.strerror(err)}")
+
+
+def enc(s):
+    return s.encode() if isinstance(s, str) else s
+
+
+def mount(src, target, fstype, flags=0, data=None):
+    check(libc.mount(enc(src), enc(target), enc(fstype), flags, enc(data)),
+          f"mount {target}")
+
+
+def pivot_root(new_root):
+    mount(new_root, new_root, None, MS_BIND | MS_REC)
+    put_old = os.path.join(new_root, ".old_root")
+    os.makedirs(put_old, exist_ok=True)
+    check(libc.syscall(ctypes.c_long(SYS_PIVOT_ROOT), enc(new_root), enc(put_old)),
+          "pivot_root")
+    os.chdir("/")
+    check(libc.umount2(b"/.old_root", MNT_DETACH), "umount old root")
+    os.rmdir("/.old_root")
+
+
+def setup_dev():
+    mount("tmpfs", "/dev", "tmpfs", MS_NOSUID | MS_STRICTATIME,
+          "mode=755,size=65536k")
+    devices = {
+        "null": (1, 3), "zero": (1, 5), "full": (1, 7),
+        "random": (1, 8), "urandom": (1, 9), "tty": (5, 0),
+    }
+    for name, (major, minor) in devices.items():
+        path = f"/dev/{name}"
+        os.mknod(path, 0o666 | stat.S_IFCHR, os.makedev(major, minor))
+        os.chmod(path, 0o666)
+    os.mkdir("/dev/pts")
+    mount("devpts", "/dev/pts", "devpts", MS_NOSUID | MS_NOEXEC,
+          "newinstance,ptmxmode=0666,mode=620")
+    os.symlink("/dev/pts/ptmx", "/dev/ptmx")
+    os.mkdir("/dev/shm")
+    mount("shm", "/dev/shm", "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
+          "mode=1777,size=65536k")
+    os.symlink("/proc/self/fd", "/dev/fd")
+    os.symlink("/proc/self/fd/0", "/dev/stdin")
+    os.symlink("/proc/self/fd/1", "/dev/stdout")
+    os.symlink("/proc/self/fd/2", "/dev/stderr")
+
+
+def resolve(name, path):
+    if "/" in name:
+        return name
+    for directory in path.split(":"):
+        candidate = os.path.join(directory, name)
+        if os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError(name)
+
+
+def make_env(hostname, extra):
+    env = {
+        "PATH": DEFAULT_PATH,
+        "HOME": "/root",
+        "HOSTNAME": hostname,
+        "TERM": os.environ.get("TERM", "xterm"),
+    }
+    for item in extra:
+        key, _, value = item.partition("=")
+        env[key] = value
+    return env
+
+
+def parse_volume(spec):
+    parts = spec.split(":")
+    if len(parts) < 2:
+        raise ValueError(f"bad volume spec (use host:container[:ro]): {spec}")
+    src = os.path.abspath(parts[0])
+    if not os.path.exists(src):
+        os.makedirs(src)
+    return (src, parts[1], len(parts) > 2 and parts[2] == "ro")
+
+
+def child(cfg, ready_w, go_r):
+    try:
+        cgroups.join(cfg["cgroup"])
+        check(libc.unshare(CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET), "unshare")
+
+        os.write(ready_w, b"1")
+        os.close(ready_w)
+        os.read(go_r, 1)
+        os.close(go_r)
+
+        hostname = cfg["hostname"].encode()
+        check(libc.sethostname(hostname, len(hostname)), "sethostname")
+        mount(None, "/", None, MS_REC | MS_PRIVATE)
+
+        merged = os.path.join(cfg["root"], "merged")
+        mount("overlay", merged, "overlay", 0,
+              storage.options(cfg["root"], cfg["layers"]))
+        for src, dst, read_only in cfg["volumes"]:
+            target = merged + dst
+            os.makedirs(target, exist_ok=True)
+            mount(src, target, None, MS_BIND)
+            if read_only:
+                mount(None, target, None, MS_BIND | MS_REMOUNT | MS_RDONLY)
+        pivot_root(merged)
+
+        mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC)
+        mount("sysfs", "/sys", "sysfs", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC)
+        setup_dev()
+        mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777")
+
+        with open("/etc/resolv.conf", "w") as f:
+            f.write("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+        with open("/etc/hosts", "w") as f:
+            f.write(f"127.0.0.1 localhost\n{cfg['ip']} {cfg['hostname']}\n")
+
+        env = cfg["env"]
+        os.execve(resolve(cfg["cmd"][0], env["PATH"]), cfg["cmd"], env)
+    except BaseException as exc:
+        os.write(2, f"[mydocker] {exc}\n".encode())
+    os._exit(127)
+
+
+def shim_main(cfg, ready_r, ready_w, go_r, go_w, pid_r, pid_w):
+    code = 1
+    try:
+        os.close(ready_r)
+        os.close(go_w)
+        os.close(pid_r)
+        check(libc.unshare(CLONE_NEWPID), "unshare")
+        init = os.fork()
+        if init == 0:
+            os.close(pid_w)
+            child(cfg, ready_w, go_r)
+        os.write(pid_w, f"{init:010d}".encode())
+        os.close(pid_w)
+        os.close(ready_w)
+        os.close(go_r)
+        _, status = os.waitpid(init, 0)
+        code = os.waitstatus_to_exitcode(status)
+        code = code if code >= 0 else 128 - code
+    except BaseException as exc:
+        print(f"[mydocker] {exc}", file=sys.stderr)
+    finally:
+        os._exit(code)
+
+
+def lifecycle(args, container_id):
+    data = {
+        "id": container_id,
+        "name": args.name,
+        "rootfs": args.rootfs,
+        "cmd": args.cmd,
+        "created": time.time(),
+        "status": "starting",
+        "monitor": os.getpid(),
+        "pid": None,
+        "ip": None,
+        "cgroup": None,
+        "hostname": container_id,
+        "ports": args.publish,
+        "exit_code": None,
+        "error": None,
+    }
+    state.save(data)
+
+    servers = []
+    cgroup_path = root = ip = host_if = None
+    code = 1
+    try:
+        publish = [ports.parse(spec) for spec in args.publish]
+        volumes = [parse_volume(spec) for spec in args.volume]
+        for host_port, _ in publish:
+            servers.append(ports.bind(host_port))
+
+        cgroup_path = cgroups.create(container_id, args.memory, args.cpus, args.pids)
+        data["cgroup"] = cgroup_path
+        root = storage.prepare(container_id)
+        network.setup_host()
+        ip = network.allocate_ip(container_id)
+        data["ip"] = ip
+
+        cfg = {
+            "root": root,
+            "layers": args.rootfs.split(":"),
+            "cmd": args.cmd,
+            "cgroup": cgroup_path,
+            "ip": ip,
+            "hostname": container_id,
+            "env": make_env(container_id, args.env),
+            "volumes": volumes,
+        }
+
+        ready_r, ready_w = os.pipe()
+        go_r, go_w = os.pipe()
+        pid_r, pid_w = os.pipe()
+
+        shim = os.fork()
+        if shim == 0:
+            shim_main(cfg, ready_r, ready_w, go_r, go_w, pid_r, pid_w)
+
+        os.close(ready_w)
+        os.close(go_r)
+        os.close(pid_w)
+
+        failure = None
+        init_pid = None
+        try:
+            init_pid = int(os.read(pid_r, 10))
+            if os.read(ready_r, 1) != b"1":
+                raise RuntimeError("container failed to start")
+            host_if = network.attach(container_id, init_pid, ip)
+            data.update(pid=init_pid, status="running")
+            state.save(data)
+            for server, (_, container_port) in zip(servers, publish):
+                ports.serve(server, ip, container_port)
+            os.write(go_w, b"1")
+        except Exception as exc:
+            failure = exc
+            try:
+                os.kill(init_pid or shim, signal.SIGKILL)
+            except OSError:
+                pass
+        finally:
+            for fd in (pid_r, ready_r, go_w):
+                os.close(fd)
+
+        _, status = os.waitpid(shim, 0)
+        code = os.waitstatus_to_exitcode(status)
+        if failure is not None:
+            raise failure
+    except Exception as exc:
+        code = 1
+        data["error"] = str(exc)
+        print(f"[mydocker] {exc}", file=sys.stderr)
+    finally:
+        for server in servers:
+            server.close()
+        if cgroup_path and cgroups.oom_kills(cgroup_path):
+            print(f"[mydocker] container {container_id} was OOM-killed", file=sys.stderr)
+        if ip:
+            network.detach(host_if, ip)
+        if cgroup_path:
+            cgroups.destroy(cgroup_path)
+        if root:
+            storage.cleanup(root)
+        data.update(status="exited", exit_code=code, finished=time.time())
+        state.save(data)
+        if args.rm:
+            state.remove(container_id)
+    return code
+
+
+def run_cmd(args):
+    if args.name and any(c.get("name") == args.name for c in state.all_containers()):
+        sys.exit(f"name already in use: {args.name}")
+    container_id = uuid.uuid4().hex[:12]
+
+    if not args.detach:
+        sys.exit(lifecycle(args, container_id))
+
+    os.makedirs(state.LOGS, exist_ok=True)
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            os.setsid()
+            devnull = os.open(os.devnull, os.O_RDONLY)
+            log_fd = os.open(state.log_path(container_id),
+                             os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            os.dup2(devnull, 0)
+            os.dup2(log_fd, 1)
+            os.dup2(log_fd, 2)
+            os.close(devnull)
+            os.close(log_fd)
+            code = lifecycle(args, container_id)
+        finally:
+            os._exit(code)
+
+    deadline = time.time() + 15
+    current = None
+    while time.time() < deadline:
+        try:
+            current = state.load(container_id)
+            if current["status"] != "starting":
+                break
+        except (OSError, ValueError):
+            pass
+        time.sleep(0.1)
+    if current and current.get("error"):
+        sys.exit(f"error: {current['error']}")
+    print(container_id)
+
+
+def ago(timestamp):
+    seconds = int(time.time() - timestamp)
+    if seconds < 60:
+        return f"{seconds}s ago"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86400}d ago"
+
+
+def status_of(c):
+    if c["status"] == "running" and not state.alive(c["monitor"]):
+        return "dead"
+    if c["status"] == "exited":
+        return f"exited ({c['exit_code']})"
+    return c["status"]
+
+
+def ps_cmd(args):
+    rows = []
+    for c in state.all_containers():
+        status = status_of(c)
+        if not args.all and not status.startswith(("running", "starting")):
+            continue
+        rows.append((c["id"], c.get("name") or "-", " ".join(c["cmd"])[:28],
+                     ago(c["created"]), status, c.get("ip") or "-",
+                     ",".join(c.get("ports") or []) or "-"))
+    header = ("CONTAINER ID", "NAME", "COMMAND", "CREATED", "STATUS", "IP", "PORTS")
+    table = [header] + rows
+    widths = [max(len(str(row[i])) for row in table) for i in range(len(header))]
+    for row in table:
+        print("  ".join(str(v).ljust(w) for v, w in zip(row, widths)).rstrip())
+
+
+def wait_exit(container_id, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if state.load(container_id)["status"] == "exited":
+                return True
+        except (OSError, ValueError):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def terminate(c, timeout):
+    pid = c.get("pid")
+    if not pid or not state.alive(pid):
+        return
+    if timeout > 0:
+        os.kill(pid, signal.SIGTERM)
+        if wait_exit(c["id"], timeout):
+            return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    wait_exit(c["id"], 10)
+
+
+def stop_cmd(args):
+    c = state.find(args.container)
+    if status_of(c) != "running":
+        sys.exit("container is not running")
+    terminate(c, args.time)
+    print(c["id"])
+
+
+def rm_cmd(args):
+    for ref in args.containers:
+        c = state.find(ref)
+        if status_of(c) == "running":
+            if not args.force:
+                sys.exit(f"container {c['id']} is running: stop it first or use -f")
+            terminate(c, 0)
+        state.remove(c["id"])
+        print(c["id"])
+
+
+def logs_cmd(args):
+    c = state.find(args.container)
+    try:
+        f = open(state.log_path(c["id"]), "rb")
+    except OSError:
+        sys.exit("no logs (only containers started with -d have logs)")
+    with f:
+        while True:
+            chunk = f.read(65536)
+            if chunk:
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+                continue
+            if not args.follow:
+                return
+            try:
+                finished = state.load(c["id"])["status"] == "exited"
+            except (OSError, ValueError):
+                return
+            if finished:
+                chunk = f.read()
+                if chunk:
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                return
+            time.sleep(0.3)
+
+
+def exec_cmd(args):
+    c = state.find(args.container)
+    pid = c.get("pid")
+    if status_of(c) != "running" or not state.alive(pid):
+        sys.exit("container is not running")
+
+    ns = {name: os.open(f"/proc/{pid}/ns/{name}", os.O_RDONLY)
+          for name in ("pid", "net", "uts", "mnt")}
+    root_fd = os.open(f"/proc/{pid}/root", os.O_RDONLY)
+    env = make_env(c["hostname"], [])
+
+    os.setns(ns["pid"], CLONE_NEWPID)
+    child_pid = os.fork()
+    if child_pid == 0:
+        try:
+            cgroups.join(c["cgroup"])
+            os.setns(ns["net"], CLONE_NEWNET)
+            os.setns(ns["uts"], CLONE_NEWUTS)
+            os.setns(ns["mnt"], CLONE_NEWNS)
+            os.fchdir(root_fd)
+            os.chroot(".")
+            os.chdir("/")
+            os.execve(resolve(args.cmd[0], env["PATH"]), args.cmd, env)
+        except BaseException as exc:
+            os.write(2, f"[mydocker] {exc}\n".encode())
+        os._exit(127)
+
+    _, status = os.waitpid(child_pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    sys.exit(code if code >= 0 else 128 - code)
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="mydocker")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    r = sub.add_parser("run")
+    r.add_argument("-d", "--detach", action="store_true")
+    r.add_argument("--rm", action="store_true")
+    r.add_argument("--name")
+    r.add_argument("-p", "--publish", action="append", default=[])
+    r.add_argument("-v", "--volume", action="append", default=[])
+    r.add_argument("-e", "--env", action="append", default=[])
+    r.add_argument("--memory")
+    r.add_argument("--cpus")
+    r.add_argument("--pids", type=int)
+    r.add_argument("rootfs")
+    r.add_argument("cmd", nargs="+")
+
+    p = sub.add_parser("ps")
+    p.add_argument("-a", "--all", action="store_true")
+
+    x = sub.add_parser("exec")
+    x.add_argument("container")
+    x.add_argument("cmd", nargs="+")
+
+    s = sub.add_parser("stop")
+    s.add_argument("-t", "--time", type=int, default=10)
+    s.add_argument("container")
+
+    m = sub.add_parser("rm")
+    m.add_argument("-f", "--force", action="store_true")
+    m.add_argument("containers", nargs="+")
+
+    lg = sub.add_parser("logs")
+    lg.add_argument("-f", "--follow", action="store_true")
+    lg.add_argument("container")
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    if getattr(args, "cmd", None) and args.cmd[0] == "--":
+        args.cmd = args.cmd[1:]
+    if args.command in ("run", "exec") and not args.cmd:
+        sys.exit("no command given")
+    handlers = {
+        "run": run_cmd, "ps": ps_cmd, "exec": exec_cmd,
+        "stop": stop_cmd, "rm": rm_cmd, "logs": logs_cmd,
+    }
+    handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
