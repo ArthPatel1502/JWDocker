@@ -6,6 +6,7 @@ import network
 import state
 import ports
 import images
+import builder
 
 CLONE_NEWNS  = 0x00020000
 CLONE_NEWUTS = 0x04000000
@@ -282,6 +283,14 @@ def lifecycle(args, container_id):
         if cgroup_path:
             cgroups.destroy(cgroup_path)
         if root:
+            if code == 0 and getattr(args, "capture", None):
+                upper = os.path.join(root, "upper")
+                for leaf in ("hosts", "resolv.conf"):
+                    try:
+                        os.remove(os.path.join(upper, "etc", leaf))
+                    except OSError:
+                        pass
+                os.rename(upper, args.capture)
             storage.cleanup(root)
         data.update(status="exited", exit_code=code, finished=time.time())
         state.save(data)
@@ -537,6 +546,19 @@ def rmi_cmd(args):
         print(f"Untagged: {entry['key']}")
 
 
+def build_cmd(args):
+    dockerfile = args.file or os.path.join(args.context, "Dockerfile")
+    try:
+        build_args = dict(item.split("=", 1) for item in args.build_arg)
+    except ValueError:
+        sys.exit("--build-arg must look like NAME=value")
+    try:
+        builder.build(dockerfile, args.context, args.tag or "build:latest",
+                      build_args, lifecycle, pull_or_exit)
+    except (RuntimeError, OSError) as exc:
+        sys.exit(f"build failed: {exc}")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="mydocker")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -580,6 +602,12 @@ def build_parser():
 
     ri = sub.add_parser("rmi")
     ri.add_argument("images", nargs="+")
+
+    b = sub.add_parser("build")
+    b.add_argument("-t", "--tag")
+    b.add_argument("-f", "--file")
+    b.add_argument("--build-arg", action="append", default=[])
+    b.add_argument("context")
     return parser
 
 
@@ -593,6 +621,7 @@ def main():
         "run": run_cmd, "ps": ps_cmd, "exec": exec_cmd,
         "stop": stop_cmd, "rm": rm_cmd, "logs": logs_cmd,
         "pull": pull_cmd, "images": images_cmd, "rmi": rmi_cmd,
+        "build": build_cmd,
     }
     handlers[args.command](args)
 
