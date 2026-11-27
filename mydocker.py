@@ -5,6 +5,7 @@ import storage
 import network
 import state
 import ports
+import images
 
 CLONE_NEWNS  = 0x00020000
 CLONE_NEWUTS = 0x04000000
@@ -145,6 +146,9 @@ def child(cfg, ready_w, go_r):
             f.write(f"127.0.0.1 localhost\n{cfg['ip']} {cfg['hostname']}\n")
 
         env = cfg["env"]
+        workdir = cfg.get("workdir") or "/"
+        os.makedirs(workdir, exist_ok=True)
+        os.chdir(workdir)
         os.execve(resolve(cfg["cmd"][0], env["PATH"]), cfg["cmd"], env)
     except BaseException as exc:
         os.write(2, f"[mydocker] {exc}\n".encode())
@@ -191,6 +195,9 @@ def lifecycle(args, container_id):
         "ports": args.publish,
         "exit_code": None,
         "error": None,
+        "image": args.image_key,
+        "env": None,
+        "workdir": args.workdir,
     }
     state.save(data)
 
@@ -212,14 +219,16 @@ def lifecycle(args, container_id):
 
         cfg = {
             "root": root,
-            "layers": args.rootfs.split(":"),
+            "layers": args.layers,
             "cmd": args.cmd,
             "cgroup": cgroup_path,
             "ip": ip,
             "hostname": container_id,
-            "env": make_env(container_id, args.env),
+            "env": make_env(container_id, args.image_env + args.env),
             "volumes": volumes,
+            "workdir": args.workdir,
         }
+        data["env"] = cfg["env"]
 
         ready_r, ready_w = os.pipe()
         go_r, go_w = os.pipe()
@@ -281,9 +290,41 @@ def lifecycle(args, container_id):
     return code
 
 
+def pull_or_exit(ref):
+    try:
+        return images.pull(ref)
+    except (RuntimeError, OSError) as exc:
+        sys.exit(f"pull failed: {exc}")
+
+
+def prepare_image(args):
+    args.image_key = None
+    args.image_env = []
+    args.workdir = "/"
+    if os.path.isdir(args.rootfs.split(":")[0]):
+        args.layers = args.rootfs.split(":")
+        if not args.cmd:
+            sys.exit("no command given")
+        return
+    entry = images.lookup(args.rootfs)
+    if entry is None:
+        print(f"Unable to find image '{args.rootfs}' locally", file=sys.stderr)
+        entry = pull_or_exit(args.rootfs)
+    config = entry["config"]
+    command = (config.get("Entrypoint") or []) + (args.cmd or config.get("Cmd") or [])
+    if not command:
+        sys.exit("no command given and the image defines none")
+    args.cmd = command
+    args.image_key = entry["key"]
+    args.image_env = config.get("Env") or []
+    args.workdir = config.get("WorkingDir") or "/"
+    args.layers = images.layer_paths(entry)
+
+
 def run_cmd(args):
     if args.name and any(c.get("name") == args.name for c in state.all_containers()):
         sys.exit(f"name already in use: {args.name}")
+    prepare_image(args)
     container_id = uuid.uuid4().hex[:12]
 
     if not args.detach:
@@ -440,7 +481,7 @@ def exec_cmd(args):
     ns = {name: os.open(f"/proc/{pid}/ns/{name}", os.O_RDONLY)
           for name in ("pid", "net", "uts", "mnt")}
     root_fd = os.open(f"/proc/{pid}/root", os.O_RDONLY)
-    env = make_env(c["hostname"], [])
+    env = c.get("env") or make_env(c["hostname"], [])
 
     os.setns(ns["pid"], CLONE_NEWPID)
     child_pid = os.fork()
@@ -452,7 +493,7 @@ def exec_cmd(args):
             os.setns(ns["mnt"], CLONE_NEWNS)
             os.fchdir(root_fd)
             os.chroot(".")
-            os.chdir("/")
+            os.chdir(c.get("workdir") or "/")
             os.execve(resolve(args.cmd[0], env["PATH"]), args.cmd, env)
         except BaseException as exc:
             os.write(2, f"[mydocker] {exc}\n".encode())
@@ -461,6 +502,39 @@ def exec_cmd(args):
     _, status = os.waitpid(child_pid, 0)
     code = os.waitstatus_to_exitcode(status)
     sys.exit(code if code >= 0 else 128 - code)
+
+
+def print_table(table):
+    widths = [max(len(str(row[i])) for row in table) for i in range(len(table[0]))]
+    for row in table:
+        print("  ".join(str(v).ljust(w) for v, w in zip(row, widths)).rstrip())
+
+
+def pull_cmd(args):
+    entry = pull_or_exit(args.image)
+    print(f"{entry['key']}  {entry['id']}")
+
+
+def images_cmd(args):
+    table = [("REPOSITORY", "TAG", "IMAGE ID", "PULLED", "SIZE")]
+    for e in images.all_images():
+        repo, _, tag = e["key"].rpartition(":")
+        repo = repo.removeprefix("library/")
+        table.append((repo, tag, e["id"], ago(e["pulled"]), f"{e['size'] / 1e6:.1f}MB"))
+    print_table(table)
+
+
+def rmi_cmd(args):
+    for ref in args.images:
+        entry = images.lookup(ref)
+        if entry is None:
+            sys.exit(f"no such image: {ref}")
+        users = [c for c in state.all_containers()
+                 if c.get("image") == entry["key"] and status_of(c) == "running"]
+        if users:
+            sys.exit(f"image {ref} is used by running container {users[0]['id']}")
+        images.remove(entry)
+        print(f"Untagged: {entry['key']}")
 
 
 def build_parser():
@@ -478,7 +552,7 @@ def build_parser():
     r.add_argument("--cpus")
     r.add_argument("--pids", type=int)
     r.add_argument("rootfs")
-    r.add_argument("cmd", nargs="+")
+    r.add_argument("cmd", nargs="*")
 
     p = sub.add_parser("ps")
     p.add_argument("-a", "--all", action="store_true")
@@ -498,6 +572,14 @@ def build_parser():
     lg = sub.add_parser("logs")
     lg.add_argument("-f", "--follow", action="store_true")
     lg.add_argument("container")
+
+    pl = sub.add_parser("pull")
+    pl.add_argument("image")
+
+    sub.add_parser("images")
+
+    ri = sub.add_parser("rmi")
+    ri.add_argument("images", nargs="+")
     return parser
 
 
@@ -505,11 +587,12 @@ def main():
     args = build_parser().parse_args()
     if getattr(args, "cmd", None) and args.cmd[0] == "--":
         args.cmd = args.cmd[1:]
-    if args.command in ("run", "exec") and not args.cmd:
+    if args.command == "exec" and not args.cmd:
         sys.exit("no command given")
     handlers = {
         "run": run_cmd, "ps": ps_cmd, "exec": exec_cmd,
         "stop": stop_cmd, "rm": rm_cmd, "logs": logs_cmd,
+        "pull": pull_cmd, "images": images_cmd, "rmi": rmi_cmd,
     }
     handlers[args.command](args)
 
