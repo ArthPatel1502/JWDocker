@@ -282,6 +282,8 @@ class Builder:
             memory=None, cpus=None, pids=None, detach=False, rm=True,
             image_key=None, image_env=env, workdir=self.workdir(),
             layers=images.layer_paths({"layers": self.layers}), capture=capture,
+            user=self.config.get("User") or None,
+            network="bridge",
         )
         code = self.runner(namespace, uuid.uuid4().hex[:12])
         if code != 0:

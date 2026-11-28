@@ -1,4 +1,4 @@
-import os, sys, ctypes, platform, stat, argparse, uuid, signal, time
+import os, sys, ctypes, platform, stat, argparse, uuid, signal, time, subprocess
 
 import cgroups
 import storage
@@ -7,6 +7,8 @@ import state
 import ports
 import images
 import builder
+import security
+import volumes as volstore
 
 CLONE_NEWNS  = 0x00020000
 CLONE_NEWUTS = 0x04000000
@@ -105,16 +107,51 @@ def parse_volume(spec):
     parts = spec.split(":")
     if len(parts) < 2:
         raise ValueError(f"bad volume spec (use host:container[:ro]): {spec}")
-    src = os.path.abspath(parts[0])
-    if not os.path.exists(src):
-        os.makedirs(src)
-    return (src, parts[1], len(parts) > 2 and parts[2] == "ro")
+    read_only = len(parts) > 2 and parts[2] == "ro"
+    source = parts[0]
+    if source.startswith(("/", ".", "~")):
+        src = os.path.abspath(os.path.expanduser(source))
+        if not os.path.exists(src):
+            os.makedirs(src)
+        return (src, parts[1], read_only, None)
+    volstore.create(source)
+    return (volstore.data_path(source), parts[1], read_only, source)
+
+
+MASKED_PATHS = [
+    "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/timer_list",
+    "/proc/timer_stats", "/proc/sched_debug", "/proc/scsi", "/sys/firmware",
+]
+READONLY_PATHS = [
+    "/proc/asound", "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys",
+    "/proc/sysrq-trigger",
+]
+
+
+def mask_paths():
+    for path in MASKED_PATHS:
+        if not os.path.exists(path):
+            continue
+        if os.path.isdir(path):
+            mount("tmpfs", path, "tmpfs",
+                  MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=4k")
+        else:
+            mount("/dev/null", path, None, MS_BIND)
+    for path in READONLY_PATHS:
+        if not os.path.exists(path):
+            continue
+        mount(path, path, None, MS_BIND | MS_REC)
+        mount(None, path, None,
+              MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC)
 
 
 def child(cfg, ready_w, go_r):
     try:
         cgroups.join(cfg["cgroup"])
-        check(libc.unshare(CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWNET), "unshare")
+        flags = CLONE_NEWNS | CLONE_NEWUTS
+        if cfg["network_mode"] != "host":
+            flags |= CLONE_NEWNET
+        check(libc.unshare(flags), "unshare")
 
         os.write(ready_w, b"1")
         os.close(ready_w)
@@ -128,9 +165,11 @@ def child(cfg, ready_w, go_r):
         merged = os.path.join(cfg["root"], "merged")
         mount("overlay", merged, "overlay", 0,
               storage.options(cfg["root"], cfg["layers"]))
-        for src, dst, read_only in cfg["volumes"]:
+        for src, dst, read_only, vol in cfg["volumes"]:
             target = merged + dst
             os.makedirs(target, exist_ok=True)
+            if vol and os.path.isdir(target) and not os.listdir(src):
+                subprocess.run(["cp", "-a", target + "/.", src], capture_output=True)
             mount(src, target, None, MS_BIND)
             if read_only:
                 mount(None, target, None, MS_BIND | MS_REMOUNT | MS_RDONLY)
@@ -142,14 +181,21 @@ def child(cfg, ready_w, go_r):
         mount("tmpfs", "/tmp", "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777")
 
         with open("/etc/resolv.conf", "w") as f:
-            f.write("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+            f.write(cfg["resolv"])
+        hosts_line = f"{cfg['ip']} {cfg['hostname']}\n" if cfg["ip"] else ""
         with open("/etc/hosts", "w") as f:
-            f.write(f"127.0.0.1 localhost\n{cfg['ip']} {cfg['hostname']}\n")
+            f.write(f"127.0.0.1 localhost\n{hosts_line}")
 
+        sec = cfg["security"]
+        if not sec["privileged"]:
+            mask_paths()
+        if cfg["read_only"]:
+            mount(None, "/", None, MS_BIND | MS_REMOUNT | MS_RDONLY)
         env = cfg["env"]
         workdir = cfg.get("workdir") or "/"
         os.makedirs(workdir, exist_ok=True)
         os.chdir(workdir)
+        security.harden(sec, env)
         os.execve(resolve(cfg["cmd"][0], env["PATH"]), cfg["cmd"], env)
     except BaseException as exc:
         os.write(2, f"[mydocker] {exc}\n".encode())
@@ -199,23 +245,28 @@ def lifecycle(args, container_id):
         "image": args.image_key,
         "env": None,
         "workdir": args.workdir,
+        "network": args.network,
+        "volume_names": [],
     }
     state.save(data)
 
     servers = []
-    cgroup_path = root = ip = host_if = None
+    cgroup_path = root = ip = host_if = net = None
     code = 1
     try:
         publish = [ports.parse(spec) for spec in args.publish]
+        if publish and args.network in ("host", "none"):
+            raise ValueError("-p needs a bridge network")
         volumes = [parse_volume(spec) for spec in args.volume]
+        data["volume_names"] = [v[3] for v in volumes if v[3]]
         for host_port, _ in publish:
             servers.append(ports.bind(host_port))
 
         cgroup_path = cgroups.create(container_id, args.memory, args.cpus, args.pids)
         data["cgroup"] = cgroup_path
         root = storage.prepare(container_id)
-        network.setup_host()
-        ip = network.allocate_ip(container_id)
+        net = network.prepare(args.network)
+        ip = network.allocate_ip(net, container_id) if net else None
         data["ip"] = ip
 
         cfg = {
@@ -228,8 +279,13 @@ def lifecycle(args, container_id):
             "env": make_env(container_id, args.image_env + args.env),
             "volumes": volumes,
             "workdir": args.workdir,
+            "security": security.from_args(args),
+            "network_mode": args.network,
+            "resolv": network.resolv_conf(net, args.network),
+            "read_only": getattr(args, "read_only", False),
         }
         data["env"] = cfg["env"]
+        data["security"] = cfg["security"]
 
         ready_r, ready_w = os.pipe()
         go_r, go_w = os.pipe()
@@ -249,7 +305,7 @@ def lifecycle(args, container_id):
             init_pid = int(os.read(pid_r, 10))
             if os.read(ready_r, 1) != b"1":
                 raise RuntimeError("container failed to start")
-            host_if = network.attach(container_id, init_pid, ip)
+            host_if = network.attach(net, args.network, container_id, init_pid, ip)
             data.update(pid=init_pid, status="running")
             state.save(data)
             for server, (_, container_port) in zip(servers, publish):
@@ -279,7 +335,7 @@ def lifecycle(args, container_id):
         if cgroup_path and cgroups.oom_kills(cgroup_path):
             print(f"[mydocker] container {container_id} was OOM-killed", file=sys.stderr)
         if ip:
-            network.detach(host_if, ip)
+            network.detach(net, host_if, ip)
         if cgroup_path:
             cgroups.destroy(cgroup_path)
         if root:
@@ -328,6 +384,8 @@ def prepare_image(args):
     args.image_env = config.get("Env") or []
     args.workdir = config.get("WorkingDir") or "/"
     args.layers = images.layer_paths(entry)
+    if not args.user and config.get("User"):
+        args.user = config["User"]
 
 
 def run_cmd(args):
@@ -503,6 +561,8 @@ def exec_cmd(args):
             os.fchdir(root_fd)
             os.chroot(".")
             os.chdir(c.get("workdir") or "/")
+            if c.get("security"):
+                security.harden(c["security"], env)
             os.execve(resolve(args.cmd[0], env["PATH"]), args.cmd, env)
         except BaseException as exc:
             os.write(2, f"[mydocker] {exc}\n".encode())
@@ -559,6 +619,42 @@ def build_cmd(args):
         sys.exit(f"build failed: {exc}")
 
 
+def network_cmd(args):
+    try:
+        if args.action == "create":
+            net = network.create(args.name, args.subnet)
+            print(f"{net['name']}  {net['subnet']}  gateway {net['gateway']}")
+        elif args.action == "ls":
+            table = [("NAME", "SUBNET", "GATEWAY", "BRIDGE")]
+            for n in network.all_networks():
+                table.append((n["name"], n["subnet"], n["gateway"], n["bridge"]))
+            print_table(table)
+        else:
+            for name in args.names:
+                network.remove(name)
+                print(name)
+    except (RuntimeError, ValueError, OSError) as exc:
+        sys.exit(f"network {args.action} failed: {exc}")
+
+
+def volume_cmd(args):
+    try:
+        if args.action == "create":
+            volstore.create(args.name)
+            print(args.name)
+        elif args.action == "ls":
+            table = [("NAME", "CREATED", "SIZE")]
+            for v in volstore.list_all():
+                table.append((v["name"], ago(v["created"]), f"{v['size'] / 1e3:.1f}KB"))
+            print_table(table)
+        else:
+            for name in args.names:
+                volstore.remove(name)
+                print(name)
+    except (RuntimeError, OSError) as exc:
+        sys.exit(f"volume {args.action} failed: {exc}")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="mydocker")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -573,6 +669,12 @@ def build_parser():
     r.add_argument("--memory")
     r.add_argument("--cpus")
     r.add_argument("--pids", type=int)
+    r.add_argument("-u", "--user")
+    r.add_argument("--read-only", action="store_true")
+    r.add_argument("--cap-add", action="append", default=[])
+    r.add_argument("--cap-drop", action="append", default=[])
+    r.add_argument("--privileged", action="store_true")
+    r.add_argument("--network", default="bridge")
     r.add_argument("rootfs")
     r.add_argument("cmd", nargs="*")
 
@@ -608,6 +710,23 @@ def build_parser():
     b.add_argument("-f", "--file")
     b.add_argument("--build-arg", action="append", default=[])
     b.add_argument("context")
+
+    n = sub.add_parser("network")
+    nsub = n.add_subparsers(dest="action", required=True)
+    nc = nsub.add_parser("create")
+    nc.add_argument("--subnet")
+    nc.add_argument("name")
+    nsub.add_parser("ls")
+    nr = nsub.add_parser("rm")
+    nr.add_argument("names", nargs="+")
+
+    v = sub.add_parser("volume")
+    vsub = v.add_subparsers(dest="action", required=True)
+    vc = vsub.add_parser("create")
+    vc.add_argument("name")
+    vsub.add_parser("ls")
+    vr = vsub.add_parser("rm")
+    vr.add_argument("names", nargs="+")
     return parser
 
 
@@ -621,7 +740,7 @@ def main():
         "run": run_cmd, "ps": ps_cmd, "exec": exec_cmd,
         "stop": stop_cmd, "rm": rm_cmd, "logs": logs_cmd,
         "pull": pull_cmd, "images": images_cmd, "rmi": rmi_cmd,
-        "build": build_cmd,
+        "build": build_cmd, "network": network_cmd, "volume": volume_cmd,
     }
     handlers[args.command](args)
 
