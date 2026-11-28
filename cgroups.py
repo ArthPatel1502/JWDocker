@@ -31,7 +31,7 @@ def parse_size(text):
 def create(name, memory=None, cpus=None, pids=None):
     init()
     path = os.path.join(BASE, name)
-    os.makedirs(path)
+    os.makedirs(path, exist_ok=True)
     if memory:
         write(f"{path}/memory.max", parse_size(memory))
         if os.path.exists(f"{path}/memory.swap.max"):

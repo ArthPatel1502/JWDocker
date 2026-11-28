@@ -271,7 +271,7 @@ def remove(name, force=False):
     net = load(name)
     if not force:
         for c in state.all_containers():
-            busy = c.get("status") in ("running", "starting")
+            busy = c.get("status") in ("running", "starting", "restarting")
             if c.get("network") == name and busy and state.alive(c.get("monitor")):
                 raise RuntimeError(f"network {name} is in use by container {c['id']}")
     pid = net.get("dns_pid")

@@ -58,7 +58,7 @@ def in_use(name):
     for c in state.all_containers():
         if name not in (c.get("volume_names") or []):
             continue
-        if c.get("status") in ("running", "starting") and state.alive(c.get("monitor")):
+        if c.get("status") in ("running", "starting", "restarting") and state.alive(c.get("monitor")):
             return c["id"]
     return None
 

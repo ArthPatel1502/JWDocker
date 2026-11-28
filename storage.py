@@ -8,7 +8,7 @@ BASE = "/var/lib/mydocker/containers"
 def prepare(container_id):
     root = os.path.join(BASE, container_id)
     for name in ("upper", "work", "merged"):
-        os.makedirs(os.path.join(root, name))
+        os.makedirs(os.path.join(root, name), exist_ok=True)
     return root
 
 

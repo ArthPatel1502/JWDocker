@@ -1,5 +1,6 @@
 import os, sys, ctypes, platform, stat, argparse, uuid, signal, time, subprocess
 
+import json, socket, warnings
 import cgroups
 import storage
 import network
@@ -9,6 +10,9 @@ import images
 import builder
 import security
 import volumes as volstore
+import terminal
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 CLONE_NEWNS  = 0x00020000
 CLONE_NEWUTS = 0x04000000
@@ -195,6 +199,8 @@ def child(cfg, ready_w, go_r):
         workdir = cfg.get("workdir") or "/"
         os.makedirs(workdir, exist_ok=True)
         os.chdir(workdir)
+        if cfg.get("tty_fd") is not None:
+            terminal.attach_pty(socket.socket(fileno=cfg["tty_fd"]))
         security.harden(sec, env)
         os.execve(resolve(cfg["cmd"][0], env["PATH"]), cfg["cmd"], env)
     except BaseException as exc:
@@ -226,33 +232,41 @@ def shim_main(cfg, ready_r, ready_w, go_r, go_w, pid_r, pid_w):
         os._exit(code)
 
 
-def lifecycle(args, container_id):
-    data = {
-        "id": container_id,
-        "name": args.name,
-        "rootfs": args.rootfs,
-        "cmd": args.cmd,
-        "created": time.time(),
-        "status": "starting",
-        "monitor": os.getpid(),
-        "pid": None,
-        "ip": None,
-        "cgroup": None,
-        "hostname": container_id,
-        "ports": args.publish,
-        "exit_code": None,
-        "error": None,
-        "image": args.image_key,
-        "env": None,
-        "workdir": args.workdir,
-        "network": args.network,
-        "volume_names": [],
-    }
-    state.save(data)
+SNAPSHOT_KEYS = (
+    "name", "rootfs", "cmd", "publish", "volume", "env", "memory", "cpus", "pids",
+    "user", "read_only", "cap_add", "cap_drop", "privileged", "network",
+    "image_key", "image_env", "workdir", "layers", "rm", "restart",
+)
 
+
+def snapshot(args):
+    return {key: getattr(args, key, None) for key in SNAPSHOT_KEYS}
+
+
+def should_restart(policy, code, count):
+    kind, _, limit = (policy or "no").partition(":")
+    if kind in ("always", "unless-stopped"):
+        return True
+    if kind == "on-failure":
+        if code == 0:
+            return False
+        return not limit or count < int(limit)
+    return False
+
+
+def pause(seconds, marker):
+    end = time.time() + seconds
+    while time.time() < end and not os.path.exists(marker):
+        time.sleep(0.1)
+
+
+def run_once(args, container_id, data):
     servers = []
     cgroup_path = root = ip = host_if = net = None
+    tty_parent = tty_child = None
     code = 1
+    data.update(status="starting", error=None, exit_code=None, pid=None)
+    state.save(data)
     try:
         publish = [ports.parse(spec) for spec in args.publish]
         if publish and args.network in ("host", "none"):
@@ -269,6 +283,9 @@ def lifecycle(args, container_id):
         ip = network.allocate_ip(net, container_id) if net else None
         data["ip"] = ip
 
+        if getattr(args, "tty", False) and not args.detach:
+            tty_parent, tty_child = socket.socketpair()
+
         cfg = {
             "root": root,
             "layers": args.layers,
@@ -280,9 +297,10 @@ def lifecycle(args, container_id):
             "volumes": volumes,
             "workdir": args.workdir,
             "security": security.from_args(args),
+            "read_only": getattr(args, "read_only", False),
             "network_mode": args.network,
             "resolv": network.resolv_conf(net, args.network),
-            "read_only": getattr(args, "read_only", False),
+            "tty_fd": tty_child.fileno() if tty_child else None,
         }
         data["env"] = cfg["env"]
         data["security"] = cfg["security"]
@@ -295,6 +313,8 @@ def lifecycle(args, container_id):
         if shim == 0:
             shim_main(cfg, ready_r, ready_w, go_r, go_w, pid_r, pid_w)
 
+        if tty_child:
+            tty_child.close()
         os.close(ready_w)
         os.close(go_r)
         os.close(pid_w)
@@ -321,7 +341,10 @@ def lifecycle(args, container_id):
             for fd in (pid_r, ready_r, go_w):
                 os.close(fd)
 
-        _, status = os.waitpid(shim, 0)
+        if tty_parent is not None and failure is None:
+            status = terminal.interact(tty_parent, shim)
+        else:
+            _, status = os.waitpid(shim, 0)
         code = os.waitstatus_to_exitcode(status)
         if failure is not None:
             raise failure
@@ -330,6 +353,8 @@ def lifecycle(args, container_id):
         data["error"] = str(exc)
         print(f"[mydocker] {exc}", file=sys.stderr)
     finally:
+        if tty_parent is not None:
+            tty_parent.close()
         for server in servers:
             server.close()
         if cgroup_path and cgroups.oom_kills(cgroup_path):
@@ -338,20 +363,77 @@ def lifecycle(args, container_id):
             network.detach(net, host_if, ip)
         if cgroup_path:
             cgroups.destroy(cgroup_path)
-        if root:
-            if code == 0 and getattr(args, "capture", None):
-                upper = os.path.join(root, "upper")
-                for leaf in ("hosts", "resolv.conf"):
-                    try:
-                        os.remove(os.path.join(upper, "etc", leaf))
-                    except OSError:
-                        pass
-                os.rename(upper, args.capture)
-            storage.cleanup(root)
-        data.update(status="exited", exit_code=code, finished=time.time())
+        capture = getattr(args, "capture", None)
+        if root and capture and code == 0:
+            upper = os.path.join(root, "upper")
+            for leaf in ("hosts", "resolv.conf"):
+                try:
+                    os.remove(os.path.join(upper, "etc", leaf))
+                except OSError:
+                    pass
+            os.rename(upper, capture)
+    return code
+
+
+def lifecycle(args, container_id):
+    try:
+        data = state.load(container_id)
+    except (OSError, ValueError):
+        data = {"id": container_id, "created": time.time()}
+    data.setdefault("restart_count", 0)
+    data.update({
+        "name": args.name,
+        "rootfs": args.rootfs,
+        "cmd": args.cmd,
+        "status": "starting",
+        "monitor": os.getpid(),
+        "pid": None,
+        "ip": None,
+        "cgroup": None,
+        "hostname": container_id,
+        "ports": args.publish,
+        "exit_code": None,
+        "error": None,
+        "image": args.image_key,
+        "env": None,
+        "workdir": args.workdir,
+        "network": args.network,
+        "volume_names": [],
+        "restart": getattr(args, "restart", None) or "no",
+        "args": snapshot(args),
+    })
+    data.pop("finished", None)
+    marker = state.stop_marker(container_id)
+    try:
+        os.remove(marker)
+    except OSError:
+        pass
+    state.save(data)
+
+    policy = getattr(args, "restart", None) or "no"
+    delay = 0.1
+    while True:
+        started = time.time()
+        code = run_once(args, container_id, data)
+        if os.path.exists(marker) or not should_restart(policy, code, data["restart_count"]):
+            break
+        if time.time() - started > 10:
+            delay = 0.1
+        data.update(status="restarting", exit_code=code, pid=None, ip=None)
         state.save(data)
-        if args.rm:
-            state.remove(container_id)
+        pause(delay, marker)
+        if os.path.exists(marker):
+            break
+        delay = min(delay * 2, 60)
+        data["restart_count"] += 1
+
+    data.update(status="exited", exit_code=code, finished=time.time(), pid=None, ip=None)
+    state.save(data)
+    removing = getattr(args, "rm", False)
+    if removing:
+        state.remove(container_id)
+    if removing or getattr(args, "capture", None):
+        storage.cleanup(os.path.join(storage.BASE, container_id))
     return code
 
 
@@ -388,16 +470,11 @@ def prepare_image(args):
         args.user = config["User"]
 
 
-def run_cmd(args):
-    if args.name and any(c.get("name") == args.name for c in state.all_containers()):
-        sys.exit(f"name already in use: {args.name}")
-    prepare_image(args)
-    container_id = uuid.uuid4().hex[:12]
-
-    if not args.detach:
-        sys.exit(lifecycle(args, container_id))
-
+def launch_detached(args, container_id, existing=None):
     os.makedirs(state.LOGS, exist_ok=True)
+    if existing is not None:
+        existing.update(status="starting", error=None)
+        state.save(existing)
     pid = os.fork()
     if pid == 0:
         code = 1
@@ -427,7 +504,25 @@ def run_cmd(args):
         time.sleep(0.1)
     if current and current.get("error"):
         sys.exit(f"error: {current['error']}")
-    print(container_id)
+
+
+def run_cmd(args):
+    if args.name and any(c.get("name") == args.name for c in state.all_containers()):
+        sys.exit(f"name already in use: {args.name}")
+    policy = args.restart or "no"
+    kind, _, limit = policy.partition(":")
+    if kind not in ("no", "always", "unless-stopped", "on-failure") or (limit and not limit.isdigit()):
+        sys.exit(f"invalid restart policy: {policy}")
+    if args.rm and kind != "no":
+        sys.exit("--rm cannot be combined with a restart policy")
+    prepare_image(args)
+    container_id = uuid.uuid4().hex[:12]
+    if args.detach:
+        args.tty = False
+        launch_detached(args, container_id)
+        print(container_id)
+        return
+    sys.exit(lifecycle(args, container_id))
 
 
 def ago(timestamp):
@@ -442,10 +537,12 @@ def ago(timestamp):
 
 
 def status_of(c):
-    if c["status"] == "running" and not state.alive(c["monitor"]):
+    if c["status"] in ("running", "restarting", "starting") and not state.alive(c.get("monitor")):
         return "dead"
     if c["status"] == "exited":
         return f"exited ({c['exit_code']})"
+    if c["status"] == "restarting":
+        return f"restarting ({c.get('restart_count', 0)})"
     return c["status"]
 
 
@@ -453,7 +550,7 @@ def ps_cmd(args):
     rows = []
     for c in state.all_containers():
         status = status_of(c)
-        if not args.all and not status.startswith(("running", "starting")):
+        if not args.all and not status.startswith(("running", "starting", "restarting")):
             continue
         rows.append((c["id"], c.get("name") or "-", " ".join(c["cmd"])[:28],
                      ago(c["created"]), status, c.get("ip") or "-",
@@ -492,23 +589,87 @@ def terminate(c, timeout):
     wait_exit(c["id"], 10)
 
 
+def stop_container(c, timeout):
+    open(state.stop_marker(c["id"]), "w").close()
+    if c["status"] == "running":
+        terminate(c, timeout)
+    else:
+        wait_exit(c["id"], 30)
+
+
 def stop_cmd(args):
     c = state.find(args.container)
-    if status_of(c) != "running":
+    if c["status"] not in ("running", "restarting") or not state.alive(c.get("monitor")):
         sys.exit("container is not running")
-    terminate(c, args.time)
+    stop_container(c, args.time)
     print(c["id"])
 
 
 def rm_cmd(args):
     for ref in args.containers:
         c = state.find(ref)
-        if status_of(c) == "running":
+        if c["status"] in ("running", "restarting") and state.alive(c.get("monitor")):
             if not args.force:
                 sys.exit(f"container {c['id']} is running: stop it first or use -f")
-            terminate(c, 0)
+            stop_container(c, 0)
         state.remove(c["id"])
+        storage.cleanup(os.path.join(storage.BASE, c["id"]))
         print(c["id"])
+
+
+def start_one(ref):
+    c = state.find(ref)
+    if status_of(c) in ("running", "restarting", "starting"):
+        return c["id"]
+    saved = c.get("args")
+    if not saved:
+        sys.exit(f"container {c['id']} has no saved configuration")
+    args = argparse.Namespace(**saved)
+    args.detach = True
+    args.tty = False
+    launch_detached(args, c["id"], c)
+    return c["id"]
+
+
+def start_cmd(args):
+    for ref in args.containers:
+        print(start_one(ref))
+
+
+def restart_cmd(args):
+    for ref in args.containers:
+        c = state.find(ref)
+        if c["status"] in ("running", "restarting") and state.alive(c.get("monitor")):
+            stop_container(c, args.time)
+        print(start_one(ref))
+
+
+def kill_cmd(args):
+    c = state.find(args.container)
+    if status_of(c) != "running":
+        sys.exit("container is not running")
+    spec = args.signal.upper()
+    try:
+        number = int(spec) if spec.isdigit() else int(signal.Signals[spec if spec.startswith("SIG") else "SIG" + spec])
+    except KeyError:
+        sys.exit(f"invalid signal: {args.signal}")
+    os.kill(c["pid"], number)
+    print(c["id"])
+
+
+def inspect_cmd(args):
+    for ref in args.targets:
+        try:
+            c = dict(state.find(ref))
+            c["status_text"] = status_of(c)
+            print(json.dumps(c, indent=2))
+            continue
+        except SystemExit:
+            pass
+        entry = images.lookup(ref)
+        if entry is None:
+            sys.exit(f"no such object: {ref}")
+        print(json.dumps(entry, indent=2))
 
 
 def logs_cmd(args):
@@ -549,11 +710,16 @@ def exec_cmd(args):
           for name in ("pid", "net", "uts", "mnt")}
     root_fd = os.open(f"/proc/{pid}/root", os.O_RDONLY)
     env = c.get("env") or make_env(c["hostname"], [])
+    tty_parent = tty_child = None
+    if args.tty:
+        tty_parent, tty_child = socket.socketpair()
 
     os.setns(ns["pid"], CLONE_NEWPID)
     child_pid = os.fork()
     if child_pid == 0:
         try:
+            if tty_parent:
+                tty_parent.close()
             cgroups.join(c["cgroup"])
             os.setns(ns["net"], CLONE_NEWNET)
             os.setns(ns["uts"], CLONE_NEWUTS)
@@ -561,6 +727,8 @@ def exec_cmd(args):
             os.fchdir(root_fd)
             os.chroot(".")
             os.chdir(c.get("workdir") or "/")
+            if tty_child:
+                terminal.attach_pty(tty_child)
             if c.get("security"):
                 security.harden(c["security"], env)
             os.execve(resolve(args.cmd[0], env["PATH"]), args.cmd, env)
@@ -568,7 +736,12 @@ def exec_cmd(args):
             os.write(2, f"[mydocker] {exc}\n".encode())
         os._exit(127)
 
-    _, status = os.waitpid(child_pid, 0)
+    if tty_child:
+        tty_child.close()
+    if tty_parent is not None:
+        status = terminal.interact(tty_parent, child_pid)
+    else:
+        _, status = os.waitpid(child_pid, 0)
     code = os.waitstatus_to_exitcode(status)
     sys.exit(code if code >= 0 else 128 - code)
 
@@ -598,10 +771,9 @@ def rmi_cmd(args):
         entry = images.lookup(ref)
         if entry is None:
             sys.exit(f"no such image: {ref}")
-        users = [c for c in state.all_containers()
-                 if c.get("image") == entry["key"] and status_of(c) == "running"]
+        users = [c for c in state.all_containers() if c.get("image") == entry["key"]]
         if users:
-            sys.exit(f"image {ref} is used by running container {users[0]['id']}")
+            sys.exit(f"image {ref} is used by container {users[0]['id']}")
         images.remove(entry)
         print(f"Untagged: {entry['key']}")
 
@@ -675,6 +847,9 @@ def build_parser():
     r.add_argument("--cap-drop", action="append", default=[])
     r.add_argument("--privileged", action="store_true")
     r.add_argument("--network", default="bridge")
+    r.add_argument("-i", "--interactive", action="store_true")
+    r.add_argument("-t", "--tty", action="store_true")
+    r.add_argument("--restart")
     r.add_argument("rootfs")
     r.add_argument("cmd", nargs="*")
 
@@ -682,6 +857,8 @@ def build_parser():
     p.add_argument("-a", "--all", action="store_true")
 
     x = sub.add_parser("exec")
+    x.add_argument("-i", "--interactive", action="store_true")
+    x.add_argument("-t", "--tty", action="store_true")
     x.add_argument("container")
     x.add_argument("cmd", nargs="+")
 
@@ -727,6 +904,20 @@ def build_parser():
     vsub.add_parser("ls")
     vr = vsub.add_parser("rm")
     vr.add_argument("names", nargs="+")
+
+    st = sub.add_parser("start")
+    st.add_argument("containers", nargs="+")
+
+    rs = sub.add_parser("restart")
+    rs.add_argument("-t", "--time", type=int, default=10)
+    rs.add_argument("containers", nargs="+")
+
+    kl = sub.add_parser("kill")
+    kl.add_argument("-s", "--signal", default="KILL")
+    kl.add_argument("container")
+
+    ins = sub.add_parser("inspect")
+    ins.add_argument("targets", nargs="+")
     return parser
 
 
@@ -741,6 +932,8 @@ def main():
         "stop": stop_cmd, "rm": rm_cmd, "logs": logs_cmd,
         "pull": pull_cmd, "images": images_cmd, "rmi": rmi_cmd,
         "build": build_cmd, "network": network_cmd, "volume": volume_cmd,
+        "start": start_cmd, "restart": restart_cmd, "kill": kill_cmd,
+        "inspect": inspect_cmd,
     }
     handlers[args.command](args)
 

@@ -13,6 +13,10 @@ def log_path(container_id):
     return os.path.join(LOGS, f"{container_id}.log")
 
 
+def stop_marker(container_id):
+    return os.path.join(BASE, f"{container_id}.stop")
+
+
 def save(data):
     os.makedirs(BASE, exist_ok=True)
     tmp = path(data["id"]) + ".tmp"
@@ -50,7 +54,7 @@ def find(ref):
 
 
 def remove(container_id):
-    for target in (path(container_id), log_path(container_id)):
+    for target in (path(container_id), log_path(container_id), stop_marker(container_id)):
         try:
             os.remove(target)
         except OSError:
