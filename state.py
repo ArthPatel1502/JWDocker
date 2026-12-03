@@ -65,9 +65,42 @@ def alive(pid):
     if not pid:
         return False
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[-1].split()
+    except OSError:
         return False
-    except PermissionError:
-        return True
-    return True
+    return bool(fields) and fields[0] != "Z"
+
+
+EXIT = "/var/lib/mydocker/exit"
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def write_exit(container_id, code):
+    os.makedirs(EXIT, exist_ok=True)
+    tmp = os.path.join(EXIT, f"{container_id}.tmp")
+    with open(tmp, "w") as f:
+        f.write(str(code))
+    os.replace(tmp, os.path.join(EXIT, container_id))
+
+
+def read_exit(container_id):
+    try:
+        with open(os.path.join(EXIT, container_id)) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def clear_exit(container_id):
+    try:
+        os.remove(os.path.join(EXIT, container_id))
+    except OSError:
+        pass

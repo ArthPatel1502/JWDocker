@@ -95,3 +95,8 @@ def serve(bind_ip, network):
             continue
         threading.Thread(target=handle, args=(sock, data, addr, network),
                          daemon=True).start()
+
+
+if __name__ == "__main__":
+    import sys
+    serve(sys.argv[1], sys.argv[2])

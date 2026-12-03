@@ -6,6 +6,8 @@ import shutil
 import signal
 import subprocess
 import time
+import sys
+import threading
 import traceback
 
 import dns
@@ -118,7 +120,7 @@ def dns_alive(pid):
         return False
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
-            return b"mydocker" in f.read()
+            return b"dns.py" in f.read()
     except OSError:
         return False
 
@@ -126,23 +128,15 @@ def dns_alive(pid):
 def ensure_dns(net):
     if dns_alive(net.get("dns_pid")):
         return
-    pid = os.fork()
-    if pid == 0:
-        try:
-            os.setsid()
-            os.closerange(3, 4096)
-            devnull = os.open(os.devnull, os.O_RDONLY)
-            log = os.open(os.path.join(NET_DIR, f"{net['name']}.log"),
-                          os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
-            os.dup2(devnull, 0)
-            os.dup2(log, 1)
-            os.dup2(log, 2)
-            dns.serve(net["gateway"], net["name"])
-        except BaseException:
-            traceback.print_exc()
-        finally:
-            os._exit(0)
-    net["dns_pid"] = pid
+    os.makedirs(NET_DIR, exist_ok=True)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dns.py")
+    log = open(os.path.join(NET_DIR, f"{net['name']}.log"), "ab")
+    proc = subprocess.Popen([sys.executable, script, net["gateway"], net["name"]],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                            start_new_session=True, close_fds=True)
+    log.close()
+    threading.Thread(target=proc.wait, daemon=True).start()
+    net["dns_pid"] = proc.pid
     save(net)
     time.sleep(0.3)
 

@@ -201,6 +201,7 @@ def child(cfg, ready_w, go_r):
         os.chdir(workdir)
         if cfg.get("tty_fd") is not None:
             terminal.attach_pty(socket.socket(fileno=cfg["tty_fd"]))
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
         security.harden(sec, env)
         os.execve(resolve(cfg["cmd"][0], env["PATH"]), cfg["cmd"], env)
     except BaseException as exc:
@@ -401,8 +402,10 @@ def lifecycle(args, container_id):
         "volume_names": [],
         "restart": getattr(args, "restart", None) or "no",
         "args": snapshot(args),
+        "boot": state.boot_id(),
     })
     data.pop("finished", None)
+    state.clear_exit(container_id)
     marker = state.stop_marker(container_id)
     try:
         os.remove(marker)
@@ -429,12 +432,33 @@ def lifecycle(args, container_id):
 
     data.update(status="exited", exit_code=code, finished=time.time(), pid=None, ip=None)
     state.save(data)
+    if os.environ.get("MYDOCKER_WAIT"):
+        state.write_exit(container_id, code)
     removing = getattr(args, "rm", False)
     if removing:
         state.remove(container_id)
     if removing or getattr(args, "capture", None):
         storage.cleanup(os.path.join(storage.BASE, container_id))
     return code
+
+
+RUN_DEFAULTS = {
+    "name": None, "detach": False, "rm": False, "publish": [], "volume": [],
+    "env": [], "memory": None, "cpus": None, "pids": None, "user": None,
+    "read_only": False, "cap_add": [], "cap_drop": [], "privileged": False,
+    "network": "bridge", "interactive": False, "tty": False, "restart": None,
+    "rootfs": "", "cmd": [],
+}
+
+
+def args_defaults():
+    return {k: (list(v) if isinstance(v, list) else v) for k, v in RUN_DEFAULTS.items()}
+
+
+def make_run_args(body):
+    values = args_defaults()
+    values.update({k: v for k, v in body.items() if k in RUN_DEFAULTS})
+    return argparse.Namespace(**values)
 
 
 def pull_or_exit(ref):
@@ -444,7 +468,7 @@ def pull_or_exit(ref):
         sys.exit(f"pull failed: {exc}")
 
 
-def prepare_image(args):
+def prepare_image(args, allow_pull=True):
     args.image_key = None
     args.image_env = []
     args.workdir = "/"
@@ -455,6 +479,8 @@ def prepare_image(args):
         return
     entry = images.lookup(args.rootfs)
     if entry is None:
+        if not allow_pull:
+            raise LookupError(args.rootfs)
         print(f"Unable to find image '{args.rootfs}' locally", file=sys.stderr)
         entry = pull_or_exit(args.rootfs)
     config = entry["config"]
@@ -709,7 +735,8 @@ def exec_cmd(args):
     ns = {name: os.open(f"/proc/{pid}/ns/{name}", os.O_RDONLY)
           for name in ("pid", "net", "uts", "mnt")}
     root_fd = os.open(f"/proc/{pid}/root", os.O_RDONLY)
-    env = c.get("env") or make_env(c["hostname"], [])
+    env = dict(c.get("env") or make_env(c["hostname"], []))
+    env["TERM"] = os.environ.get("TERM", env.get("TERM", "xterm"))
     tty_parent = tty_child = None
     if args.tty:
         tty_parent, tty_child = socket.socketpair()
@@ -729,6 +756,7 @@ def exec_cmd(args):
             os.chdir(c.get("workdir") or "/")
             if tty_child:
                 terminal.attach_pty(tty_child)
+            signal.signal(signal.SIGPIPE, signal.SIG_DFL)
             if c.get("security"):
                 security.harden(c["security"], env)
             os.execve(resolve(args.cmd[0], env["PATH"]), args.cmd, env)
@@ -918,7 +946,32 @@ def build_parser():
 
     ins = sub.add_parser("inspect")
     ins.add_argument("targets", nargs="+")
+
+    mon = sub.add_parser("_monitor")
+    mon.add_argument("container")
+    mon.add_argument("argsfile")
     return parser
+
+
+def monitor_cmd(args):
+    with open(args.argsfile) as f:
+        data = json.load(f)
+    try:
+        os.remove(args.argsfile)
+    except OSError:
+        pass
+    sys.exit(lifecycle(argparse.Namespace(**data), args.container))
+
+
+def local_handlers():
+    return {
+        "run": run_cmd, "ps": ps_cmd, "exec": exec_cmd,
+        "stop": stop_cmd, "rm": rm_cmd, "logs": logs_cmd,
+        "pull": pull_cmd, "images": images_cmd, "rmi": rmi_cmd,
+        "build": build_cmd, "network": network_cmd, "volume": volume_cmd,
+        "start": start_cmd, "restart": restart_cmd, "kill": kill_cmd,
+        "inspect": inspect_cmd,
+    }
 
 
 def main():
@@ -927,15 +980,13 @@ def main():
         args.cmd = args.cmd[1:]
     if args.command == "exec" and not args.cmd:
         sys.exit("no command given")
-    handlers = {
-        "run": run_cmd, "ps": ps_cmd, "exec": exec_cmd,
-        "stop": stop_cmd, "rm": rm_cmd, "logs": logs_cmd,
-        "pull": pull_cmd, "images": images_cmd, "rmi": rmi_cmd,
-        "build": build_cmd, "network": network_cmd, "volume": volume_cmd,
-        "start": start_cmd, "restart": restart_cmd, "kill": kill_cmd,
-        "inspect": inspect_cmd,
-    }
-    handlers[args.command](args)
+    if args.command == "_monitor":
+        monitor_cmd(args)
+    elif os.environ.get("MYDOCKER_DIRECT"):
+        local_handlers()[args.command](args)
+    else:
+        import remote
+        remote.dispatch(args)
 
 
 if __name__ == "__main__":
