@@ -92,6 +92,7 @@ def placeholder(cid, data):
         "ports": data.get("publish") or [], "image": data.get("image_key"),
         "hostname": cid, "exit_code": None, "error": None,
         "restart": data.get("restart") or "no", "restart_count": 0,
+        "labels": data.get("labels") or {}, "aliases": data.get("aliases") or [],
     })
 
 

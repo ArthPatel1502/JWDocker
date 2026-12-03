@@ -1,6 +1,6 @@
 import os, sys, ctypes, platform, stat, argparse, uuid, signal, time, subprocess
 
-import json, socket, warnings
+import json, shlex, socket, warnings
 import cgroups
 import storage
 import network
@@ -171,7 +171,12 @@ def child(cfg, ready_w, go_r):
               storage.options(cfg["root"], cfg["layers"]))
         for src, dst, read_only, vol in cfg["volumes"]:
             target = merged + dst
-            os.makedirs(target, exist_ok=True)
+            if os.path.isfile(src):
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                if not os.path.exists(target):
+                    open(target, "w").close()
+            else:
+                os.makedirs(target, exist_ok=True)
             if vol and os.path.isdir(target) and not os.listdir(src):
                 subprocess.run(["cp", "-a", target + "/.", src], capture_output=True)
             mount(src, target, None, MS_BIND)
@@ -236,7 +241,7 @@ def shim_main(cfg, ready_r, ready_w, go_r, go_w, pid_r, pid_w):
 SNAPSHOT_KEYS = (
     "name", "rootfs", "cmd", "publish", "volume", "env", "memory", "cpus", "pids",
     "user", "read_only", "cap_add", "cap_drop", "privileged", "network",
-    "image_key", "image_env", "workdir", "layers", "rm", "restart",
+    "image_key", "image_env", "workdir", "layers", "rm", "restart", "labels", "aliases",
 )
 
 
@@ -401,6 +406,8 @@ def lifecycle(args, container_id):
         "network": args.network,
         "volume_names": [],
         "restart": getattr(args, "restart", None) or "no",
+        "labels": getattr(args, "labels", None) or {},
+        "aliases": getattr(args, "aliases", None) or [],
         "args": snapshot(args),
         "boot": state.boot_id(),
     })
@@ -447,12 +454,14 @@ RUN_DEFAULTS = {
     "env": [], "memory": None, "cpus": None, "pids": None, "user": None,
     "read_only": False, "cap_add": [], "cap_drop": [], "privileged": False,
     "network": "bridge", "interactive": False, "tty": False, "restart": None,
-    "rootfs": "", "cmd": [],
+    "rootfs": "", "cmd": [], "entrypoint": None, "workdir_override": None,
+    "labels": {}, "aliases": [],
 }
 
 
 def args_defaults():
-    return {k: (list(v) if isinstance(v, list) else v) for k, v in RUN_DEFAULTS.items()}
+    return {k: (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
+            for k, v in RUN_DEFAULTS.items()}
 
 
 def make_run_args(body):
@@ -468,14 +477,30 @@ def pull_or_exit(ref):
         sys.exit(f"pull failed: {exc}")
 
 
+def normalize_run_args(args):
+    labels = getattr(args, "labels", None) or {}
+    if isinstance(labels, list):
+        labels = dict(item.split("=", 1) if "=" in item else (item, "") for item in labels)
+    args.labels = dict(labels)
+    args.aliases = list(getattr(args, "aliases", None) or [])
+    entrypoint = getattr(args, "entrypoint", None)
+    if isinstance(entrypoint, str):
+        entrypoint = shlex.split(entrypoint)
+    args.entrypoint = entrypoint
+    args.workdir_override = getattr(args, "workdir_override", None)
+
+
 def prepare_image(args, allow_pull=True):
+    normalize_run_args(args)
     args.image_key = None
     args.image_env = []
-    args.workdir = "/"
+    args.workdir = args.workdir_override or "/"
     if os.path.isdir(args.rootfs.split(":")[0]):
         args.layers = args.rootfs.split(":")
-        if not args.cmd:
+        command = (args.entrypoint or []) + (args.cmd or [])
+        if not command:
             sys.exit("no command given")
+        args.cmd = command
         return
     entry = images.lookup(args.rootfs)
     if entry is None:
@@ -484,13 +509,16 @@ def prepare_image(args, allow_pull=True):
         print(f"Unable to find image '{args.rootfs}' locally", file=sys.stderr)
         entry = pull_or_exit(args.rootfs)
     config = entry["config"]
-    command = (config.get("Entrypoint") or []) + (args.cmd or config.get("Cmd") or [])
+    if args.entrypoint is None:
+        command = (config.get("Entrypoint") or []) + (args.cmd or config.get("Cmd") or [])
+    else:
+        command = args.entrypoint + (args.cmd or [])
     if not command:
         sys.exit("no command given and the image defines none")
     args.cmd = command
     args.image_key = entry["key"]
     args.image_env = config.get("Env") or []
-    args.workdir = config.get("WorkingDir") or "/"
+    args.workdir = args.workdir_override or config.get("WorkingDir") or "/"
     args.layers = images.layer_paths(entry)
     if not args.user and config.get("User"):
         args.user = config["User"]
@@ -878,6 +906,10 @@ def build_parser():
     r.add_argument("-i", "--interactive", action="store_true")
     r.add_argument("-t", "--tty", action="store_true")
     r.add_argument("--restart")
+    r.add_argument("--entrypoint")
+    r.add_argument("-w", "--workdir", dest="workdir_override")
+    r.add_argument("-l", "--label", dest="labels", action="append", default=[])
+    r.add_argument("--network-alias", dest="aliases", action="append", default=[])
     r.add_argument("rootfs")
     r.add_argument("cmd", nargs="*")
 
@@ -950,6 +982,8 @@ def build_parser():
     mon = sub.add_parser("_monitor")
     mon.add_argument("container")
     mon.add_argument("argsfile")
+    import compose
+    compose.add_parser(sub)
     return parser
 
 
@@ -982,6 +1016,9 @@ def main():
         sys.exit("no command given")
     if args.command == "_monitor":
         monitor_cmd(args)
+    elif args.command == "compose":
+        import compose
+        compose.dispatch(args)
     elif os.environ.get("MYDOCKER_DIRECT"):
         local_handlers()[args.command](args)
     else:

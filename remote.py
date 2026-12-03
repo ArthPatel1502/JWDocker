@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import select
+import shlex
 import signal
 import socket
 import sys
@@ -274,6 +275,10 @@ def run(args):
         "cap_drop": args.cap_drop, "privileged": args.privileged,
         "network": args.network, "interactive": args.interactive, "tty": args.tty,
         "restart": args.restart, "rootfs": abs_rootfs(args.rootfs), "cmd": args.cmd,
+        "entrypoint": shlex.split(args.entrypoint) if args.entrypoint else None,
+        "workdir_override": args.workdir_override,
+        "labels": dict(i.split("=", 1) if "=" in i else (i, "") for i in args.labels),
+        "aliases": args.aliases,
         "term": os.environ.get("TERM"),
     }
     if args.tty and os.isatty(0):

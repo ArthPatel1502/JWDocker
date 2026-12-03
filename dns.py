@@ -38,6 +38,7 @@ def lookup(network, name):
         names = {c["id"].lower()}
         if c.get("name"):
             names.add(c["name"].lower())
+        names.update(str(a).lower() for a in c.get("aliases") or [])
         if name in names:
             return c["ip"]
     return None
